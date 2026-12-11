@@ -2,16 +2,19 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   applyEventToStore,
+  CONFLICT_REASON,
   isWriteConflict,
   sweepExpired,
 } from "@/lib/billing/dodo/provision";
 import type {
+  ApplyStrategy,
   ObservedSubscription,
   SubscriptionStore,
   SubscriptionWrite,
   SubscriptionWriteResult,
 } from "@/lib/billing/dodo/provision";
-import type { CurrentState } from "@/lib/billing/dodo/events";
+import { reduceEvent, type CurrentState } from "@/lib/billing/dodo/events";
+import * as dodoEnv from "@/lib/billing/dodo/env";
 import { runEvent } from "@/lib/billing/dodo/provision-prisma";
 
 /**
@@ -802,5 +805,297 @@ describe("runEvent: escritura condicional sobre lastEventAt", () => {
     expect(db.subscriptionUpserts).toHaveLength(1);
     expect(db.subscriptionUpserts[0].data.lastEventAt).toEqual(new Date(EVENT_AT));
     expect(lastEventUpdate()?.status).toBe("done");
+  });
+});
+
+/** Evento de una pasarela no-Dodo: el payload no trae `product_id`. */
+const providerAgnosticData = {
+  subscription_id: "sub_mp_1",
+  next_billing_date: FUTURE.toISOString(),
+  metadata: {},
+};
+
+/** Estrategia mínima: sugiere un plan propio y delega en el reducer de Dodo. */
+function applyingStrategy(planName: string): ApplyStrategy {
+  return {
+    planNameFromPayload: () => planName,
+    reduce: reduceEvent,
+  };
+}
+
+describe("applyEventToStore: estrategia del proveedor", () => {
+  it("usa el plan de la estrategia en lugar del mapa de productos de Dodo", async () => {
+    const store = new FakeStore();
+
+    // Sin `product_id` el mapeo de Dodo no sugiere ningún plan: si la escritura
+    // entra en `pro`, el nombre salió de la estrategia.
+    const result = await applyEventToStore(
+      {
+        eventType: "subscription.active",
+        timestamp: EVENT_AT,
+        userId: "user_1",
+        payload: activePayload(providerAgnosticData),
+      },
+      store,
+      NOW,
+      { strategy: applyingStrategy("pro") }
+    );
+
+    expect(result).toEqual({ outcome: "applied" });
+    expect(store.writes).toHaveLength(1);
+    expect(store.writes[0].data.planId).toBe("plan_pro");
+    expect(store.writes[0].data.planName).toBe("pro");
+  });
+
+  it("llama al reducer de la estrategia con el evento y el resolvedor de planes", async () => {
+    const store = new FakeStore();
+    const seen: Array<{
+      data: Record<string, unknown> | null;
+      planName: string | null;
+    }> = [];
+    let resolved: Array<string | null> = [];
+
+    const strategy: ApplyStrategy = {
+      planNameFromPayload: () => "pro",
+      reduce: (event, current, now, resolvePlanId) => {
+        seen.push({ data: event.data, planName: event.planName });
+        // El callback sólo conoce los planes candidatos del evento (más free).
+        resolved = [
+          resolvePlanId("pro"),
+          resolvePlanId("free"),
+          resolvePlanId("enterprise"),
+        ];
+
+        return reduceEvent(event, current, now, resolvePlanId);
+      },
+    };
+
+    const result = await applyEventToStore(
+      {
+        eventType: "subscription.active",
+        timestamp: EVENT_AT,
+        userId: "user_1",
+        payload: activePayload(providerAgnosticData),
+      },
+      store,
+      NOW,
+      { strategy }
+    );
+
+    expect(result).toEqual({ outcome: "applied" });
+    expect(seen).toHaveLength(1);
+    expect(seen[0].data).toBe(providerAgnosticData);
+    expect(seen[0].planName).toBe("pro");
+    expect(resolved).toEqual(["plan_pro", "plan_free", null]);
+  });
+
+  it("no escribe cuando la estrategia descarta el evento como ignored", async () => {
+    const store = new FakeStore();
+
+    const result = await applyEventToStore(
+      {
+        eventType: "subscription.active",
+        timestamp: EVENT_AT,
+        userId: "user_1",
+        payload: activePayload(providerAgnosticData),
+      },
+      store,
+      NOW,
+      {
+        strategy: {
+          planNameFromPayload: () => "pro",
+          reduce: () => ({ outcome: "ignored" }),
+        },
+      }
+    );
+
+    expect(result).toEqual({ outcome: "ignored" });
+    expect(store.observedWrites).toHaveLength(0);
+    expect(store.subscriptions.has("user_1")).toBe(false);
+  });
+
+  it("no escribe cuando la estrategia no resuelve el evento", async () => {
+    const store = new FakeStore();
+
+    const result = await applyEventToStore(
+      {
+        eventType: "subscription.active",
+        timestamp: EVENT_AT,
+        userId: "user_1",
+        payload: activePayload(providerAgnosticData),
+      },
+      store,
+      NOW,
+      {
+        strategy: {
+          planNameFromPayload: () => "pro",
+          reduce: () => ({ outcome: "unresolved" }),
+        },
+      }
+    );
+
+    expect(result).toEqual({ outcome: "unresolved" });
+    expect(store.observedWrites).toHaveLength(0);
+    expect(store.subscriptions.has("user_1")).toBe(false);
+  });
+
+  it("informa el conflicto de la escritura con estrategia propia igual que con la de Dodo", async () => {
+    const store = new FakeStore();
+    store.writeResult = { applied: false, reason: CONFLICT_REASON };
+
+    const result = await applyEventToStore(
+      {
+        eventType: "subscription.active",
+        timestamp: EVENT_AT,
+        userId: "user_1",
+        payload: activePayload(providerAgnosticData),
+      },
+      store,
+      NOW,
+      { strategy: applyingStrategy("pro") }
+    );
+
+    expect(result).toEqual({
+      outcome: "stale",
+      reason: CONFLICT_REASON,
+      conflict: true,
+    });
+    expect(isWriteConflict(result)).toBe(true);
+    expect(store.writes).toHaveLength(0);
+  });
+
+  it("sin estrategia sigue mapeando el plan por el producto de Dodo", async () => {
+    const store = new FakeStore();
+
+    const result = await applyEventToStore(
+      {
+        eventType: "subscription.active",
+        timestamp: EVENT_AT,
+        userId: "user_1",
+        payload: activePayload({
+          subscription_id: "sub_123",
+          product_id: "pdt_starter_789",
+          next_billing_date: FUTURE.toISOString(),
+          metadata: {},
+        }),
+      },
+      store,
+      NOW,
+      { products: { DODO_PRODUCT_STARTER: "pdt_starter_789" } }
+    );
+
+    expect(result).toEqual({ outcome: "applied" });
+    expect(store.writes[0].data.planId).toBe("plan_starter");
+  });
+});
+
+/**
+ * Payload que deja la ruta de MP en la cola: el snapshot **releído por API**
+ * (nunca el body del webhook) y la fecha del evento.
+ */
+function mercadopagoPayload(overrides: Record<string, unknown> = {}) {
+  return {
+    eventDate: EVENT_AT,
+    snapshot: {
+      id: "2c4f9e1a7b3d4c5e6f708192",
+      status: "authorized",
+      externalReference: "user_1",
+      reason: "starter",
+      preapprovalPlanId: "2c4f9e1a7b3d4c5e6f708199",
+      transactionAmount: 19900,
+      currencyId: "COP",
+      frequency: 1,
+      frequencyType: "months",
+      nextBillingDate: FUTURE.toISOString(),
+      ...overrides,
+    },
+  };
+}
+
+describe("runEvent: dispatch por proveedor", () => {
+  beforeEach(resetDb);
+
+  it("aplica un evento de MP con el adaptador de su proveedor", async () => {
+    db.state.row = webhookRow({
+      provider: "mercadopago",
+      eventType: "subscription_preapproval",
+      payload: mercadopagoPayload(),
+    });
+
+    await runEvent("evt_1");
+
+    expect(db.subscriptionUpserts).toHaveLength(1);
+
+    const written = db.subscriptionUpserts[0].data;
+
+    expect(written.userId).toBe("user_1");
+    expect(written.provider).toBe("mercadopago");
+    expect(written.externalId).toBe("2c4f9e1a7b3d4c5e6f708192");
+    expect(written.planId).toBe("plan_starter");
+    expect(written.status).toBe("active");
+    expect(written.currentPeriodEnd).toEqual(FUTURE);
+    // El usuario sale del `external_reference` del snapshot: sin email ni
+    // metadata, la resolución de Dodo no interviene.
+    expect(db.userLookups).toHaveLength(0);
+    expect(lastEventUpdate()?.status).toBe("done");
+  });
+
+  it("cierra como ignored un evento de un proveedor desconocido, sin caer a Dodo", async () => {
+    db.state.row = webhookRow({ provider: "stripe" });
+
+    await runEvent("evt_1");
+
+    expect(db.subscriptionUpserts).toHaveLength(0);
+    expect(db.subscriptionUpdates).toHaveLength(0);
+    expect(lastEventUpdate()?.status).toBe("ignored");
+    expect(lastEventUpdate()?.lastError).toBe("unknown_provider:stripe");
+    expect(db.userLookups).toHaveLength(0);
+  });
+
+  it("cierra como ignored un evento de MP sin external_reference, sin escribir", async () => {
+    db.state.row = webhookRow({
+      provider: "mercadopago",
+      eventType: "subscription_preapproval",
+      payload: mercadopagoPayload({ externalReference: null }),
+    });
+
+    await runEvent("evt_1");
+
+    expect(db.subscriptionUpserts).toHaveLength(0);
+    expect(db.subscriptionUpdates).toHaveLength(0);
+    expect(lastEventUpdate()?.status).toBe("ignored");
+    expect(lastEventUpdate()?.lastError).toBe("missing_user_id");
+  });
+
+  it("no toca la config de Dodo cuando el evento de MP no trae snapshot usable", async () => {
+    const readDodoConfig = vi.spyOn(dodoEnv, "readDodoConfig");
+
+    try {
+      // Control: el camino de Dodo sí lee la config. Sin esto, la aserción de
+      // abajo pasaría incluso si el espía no estuviera mirando nada.
+      await runEvent("evt_1");
+
+      expect(readDodoConfig).toHaveBeenCalled();
+
+      readDodoConfig.mockClear();
+      db.eventUpdates.length = 0;
+      db.subscriptionUpserts.length = 0;
+      db.subscriptionUpdates.length = 0;
+
+      db.state.row = webhookRow({
+        provider: "mercadopago",
+        eventType: "subscription_preapproval",
+        payload: { eventDate: EVENT_AT },
+      });
+
+      await runEvent("evt_1");
+
+      expect(db.subscriptionUpserts).toHaveLength(0);
+      expect(db.subscriptionUpdates).toHaveLength(0);
+      expect(lastEventUpdate()?.status).toBe("ignored");
+      expect(readDodoConfig).not.toHaveBeenCalled();
+    } finally {
+      readDodoConfig.mockRestore();
+    }
   });
 });

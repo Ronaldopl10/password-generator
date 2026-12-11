@@ -5,10 +5,23 @@
  * orquestación (`events.ts`, `provision.ts`) son puros y se testean sin base de
  * datos. Acá vive también el drenaje de una fila de `BillingWebhookEvent`:
  * lease atómico, aplicación y estado final, sin re-lanzar errores.
+ *
+ * El drenaje es provider-agnóstico: la cola, el lease, el backoff y la
+ * escritura condicional no cambian entre pasarelas, y lo único propio de cada
+ * una (leer el usuario, leer la marca de tiempo y aplicar) vive detrás de un
+ * `WebhookProviderAdapter` que `runEvent` elige por `row.provider`.
  */
 
 import { Prisma } from "@/generated/prisma";
+import {
+  mercadoPagoProvider,
+  MERCADOPAGO_PROVIDER,
+} from "@/lib/billing/mercadopago/provision";
 import { prisma } from "@/lib/prisma";
+import type {
+  WebhookApplyArgs,
+  WebhookProviderAdapter,
+} from "@/lib/billing/webhook-provider";
 
 import type { DrainStore } from "./drain";
 import { readDodoConfig } from "./env";
@@ -18,6 +31,7 @@ import {
   CONFLICT_REASON,
   isWriteConflict,
   sweepExpired as sweepExpiredSubscriptions,
+  type ApplyResult,
   type ObservedSubscription,
   type SubscriptionStore,
   type SubscriptionWrite,
@@ -99,7 +113,7 @@ async function markRetryableFailure(
       data: { status, lastError, leaseUntil: retryAt },
     });
   } catch (persistError) {
-    console.error("[dodo webhook] could not persist failure", {
+    console.error("[billing webhook] could not persist failure", {
       eventId,
       attempts,
       status,
@@ -250,7 +264,7 @@ function claimableWhere(now: Date): Prisma.BillingWebhookEventWhereInput {
 }
 
 /**
- * Usuario al que pertenece el evento.
+ * Usuario al que pertenece el evento de Dodo.
  *
  * Primero `data.metadata.userId`, que es lo que escribe nuestro checkout. Un
  * pago puede llegar sin esa metadata (una suscripción creada a mano en el panel
@@ -258,9 +272,8 @@ function claimableWhere(now: Date): Prisma.BillingWebhookEventWhereInput {
  * `User.email`, que es `@unique`. Sin usuario no se provisiona: el evento se
  * parquea como `ignored`.
  */
-async function resolveUserId(
-  data: Record<string, unknown> | null
-): Promise<string | null> {
+async function resolveDodoUserId(payload: unknown): Promise<string | null> {
+  const data = asObject(asObject(payload)?.data);
   const metadata = asObject(data?.metadata);
   const fromMetadata = asString(metadata?.userId);
 
@@ -281,6 +294,77 @@ async function resolveUserId(
   });
 
   return user?.id ?? null;
+}
+
+/**
+ * Marca de tiempo del evento de Dodo: `payload.timestamp` cuando es un string o
+ * una `Date`, o nada. Nunca se sustituye por `receivedAt`.
+ */
+function dodoTimestampOf(payload: unknown): string | Date | null {
+  const timestamp = asObject(payload)?.timestamp;
+
+  return typeof timestamp === "string" || timestamp instanceof Date
+    ? timestamp
+    : null;
+}
+
+/** Proveedor que firma los eventos de Dodo Payments. */
+const DODO_PROVIDER = "dodo";
+
+/**
+ * Adaptador de Dodo: reproduce el comportamiento previo al dispatch, sin
+ * cambios. `readProducts()` se llama **sólo** acá, así que una config de Dodo
+ * incompleta no puede romper un evento de otra pasarela.
+ */
+const dodoProvider: WebhookProviderAdapter = {
+  name: DODO_PROVIDER,
+
+  resolveUserId: resolveDodoUserId,
+
+  timestampOf: dodoTimestampOf,
+
+  apply(
+    args: WebhookApplyArgs,
+    store: SubscriptionStore,
+    now: Date
+  ): Promise<ApplyResult> {
+    const payload = asObject(args.payload);
+    const data = asObject(payload?.data);
+
+    return applyEventToStore(
+      {
+        eventType: args.eventType || asString(payload?.type) || "",
+        // `EventInput.timestamp` no admite `undefined` en su tipo; el valor se
+        // pasa igual y el reducer lo resuelve a `null`.
+        timestamp: args.timestamp as string | Date,
+        userId: args.userId,
+        payload: {
+          type: asString(payload?.type) ?? args.eventType,
+          timestamp: args.timestamp ?? undefined,
+          data,
+        },
+      },
+      store,
+      now,
+      { products: readProducts() }
+    );
+  },
+};
+
+/**
+ * Adaptador que corresponde a la fila, o `null` si el proveedor no es de este
+ * pipeline. Un proveedor desconocido nunca cae a Dodo: aplicaría un payload de
+ * otra pasarela con las reglas equivocadas.
+ */
+function providerAdapter(provider: string): WebhookProviderAdapter | null {
+  switch (provider) {
+    case DODO_PROVIDER:
+      return dodoProvider;
+    case MERCADOPAGO_PROVIDER:
+      return mercadoPagoProvider;
+    default:
+      return null;
+  }
 }
 
 /**
@@ -319,9 +403,16 @@ export async function runEvent(eventId: string): Promise<void> {
     return;
   }
 
-  const payload = asObject(row.payload);
-  const data = asObject(payload?.data);
-  const userId = await resolveUserId(data);
+  const adapter = providerAdapter(row.provider);
+
+  if (adapter === null) {
+    // La fila se cierra para que no vuelva a la cola: reintentarla no puede
+    // cambiar el proveedor que trae.
+    await markIgnored(eventId, `unknown_provider:${row.provider}`);
+    return;
+  }
+
+  const userId = await adapter.resolveUserId(row.payload);
 
   if (userId === null) {
     // Sin usuario no hay a quién provisionar: se cierra la fila para que no
@@ -330,32 +421,19 @@ export async function runEvent(eventId: string): Promise<void> {
     return;
   }
 
-  // La marca de tiempo sale del payload o no existe. Nunca se sustituye por
-  // `receivedAt`: un evento sin marca de tiempo verificable lo descarta el
-  // reducer (`ignored`), no la cola.
-  const payloadTimestamp = payload?.timestamp;
-  const eventTimestamp =
-    typeof payloadTimestamp === "string" || payloadTimestamp instanceof Date
-      ? payloadTimestamp
-      : undefined;
-
   try {
-    const result = await applyEventToStore(
+    const result = await adapter.apply(
       {
-        eventType: row.eventType || asString(payload?.type) || "",
-        // `EventInput.timestamp` no admite `undefined` en su tipo; el valor se
-        // pasa igual y el reducer lo resuelve a `null`.
-        timestamp: eventTimestamp as string | Date,
         userId,
-        payload: {
-          type: asString(payload?.type) ?? row.eventType,
-          timestamp: payload?.timestamp as string | undefined,
-          data,
-        },
+        eventType: row.eventType,
+        // La marca de tiempo sale del payload o no existe. Nunca se sustituye
+        // por `receivedAt`: un evento sin marca de tiempo verificable lo
+        // descarta el reducer (`ignored`), no la cola.
+        timestamp: adapter.timestampOf(row.payload),
+        payload: row.payload,
       },
       prismaSubscriptionStore,
-      new Date(),
-      { products: readProducts() }
+      new Date()
     );
 
     if (isWriteConflict(result)) {
@@ -386,7 +464,7 @@ export async function runEvent(eventId: string): Promise<void> {
       reason
     );
 
-    console.error("[dodo webhook] provisioning failed", {
+    console.error("[billing webhook] provisioning failed", {
       eventId,
       attempts: row.attempts,
       status,
@@ -408,7 +486,7 @@ async function markIgnored(eventId: string, reason: string): Promise<void> {
       },
     });
   } catch (error) {
-    console.error("[dodo webhook] could not mark event as ignored", {
+    console.error("[billing webhook] could not mark event as ignored", {
       eventId,
       reason: truncateError(error),
     });

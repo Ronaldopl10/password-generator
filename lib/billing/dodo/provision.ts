@@ -14,6 +14,7 @@ import {
   reduceEvent,
   type CurrentState,
   type EventOutcome,
+  type ReduceResult,
 } from "./events";
 import type { DodoProducts } from "./products";
 
@@ -84,9 +85,35 @@ export interface EventInput {
   } | null;
 }
 
+/** Forma del evento que recibe un reducer, igual para todos los proveedores. */
+export interface ReducibleEvent {
+  type: string;
+  timestamp: string | Date | null;
+  data: Record<string, unknown> | null;
+  planName: string | null;
+}
+
+/** Las dos piezas que cada pasarela resuelve a su manera. */
+export interface ApplyStrategy {
+  /** Nombre de plan que sugiere el payload; `null` si no sugiere ninguno. */
+  planNameFromPayload(data: Record<string, unknown> | null): string | null;
+  /** Reducer puro: misma firma que `reduceEvent` de Dodo. */
+  reduce(
+    event: ReducibleEvent,
+    current: CurrentState,
+    now: Date,
+    resolvePlanId: (planName: string) => string | null
+  ): ReduceResult;
+}
+
 export interface ApplyEventOptions {
   /** Productos configurados, para resolver el plan por `data.product_id`. */
   products?: DodoProducts;
+  /**
+   * Piezas propias de la pasarela. Sin estrategia se usa la de Dodo: el nombre
+   * de plan sale del producto comprado y el reducer es `reduceEvent`.
+   */
+  strategy?: ApplyStrategy;
 }
 
 export interface ApplyResult {
@@ -153,10 +180,14 @@ export async function applyEventToStore(
     lastEventAt: stored?.lastEventAt ?? null,
   };
   const data = input.payload?.data ?? null;
-  const productPlanName = planNameForProductId(
-    typeof data?.product_id === "string" ? data.product_id : null,
-    options.products ?? {}
-  );
+  const strategy = options.strategy;
+  const productPlanName =
+    strategy === undefined
+      ? planNameForProductId(
+          typeof data?.product_id === "string" ? data.product_id : null,
+          options.products ?? {}
+        )
+      : strategy.planNameFromPayload(data);
 
   // El callback del reducer es sincrónico, así que los ids que puede llegar a
   // necesitar se resuelven antes de reducir.
@@ -187,7 +218,9 @@ export async function applyEventToStore(
   const resolvePlanId = (name: string): string | null =>
     name === FREE_PLAN_NAME ? freePlanId : planIds.get(name) ?? null;
 
-  const result = reduceEvent(
+  const reduce: ApplyStrategy["reduce"] = strategy?.reduce ?? reduceEvent;
+
+  const result = reduce(
     {
       type: input.eventType || input.payload?.type || "",
       timestamp: input.timestamp ?? input.payload?.timestamp ?? null,
