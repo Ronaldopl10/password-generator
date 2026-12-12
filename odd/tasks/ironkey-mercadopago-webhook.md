@@ -94,6 +94,13 @@ anotado para cuando se aborde.
 >
 > También, ¿recuerdas que en sesiones anteriores (creo que justo configurando dodo) te dije como trabajar cuando nos toque hacer pasos a pasos? osea que si yo debo hacer algo indicame el paso y espera por mi respuesta para así si es efectivo continuar al otro paso ¿recuerdas (engram)?
 
+**L6** (cierre, 11-dic-2026)
+
+- Reconciliación **verificada en producción**: `Subscription` de la cuenta nueva quedó con `provider=mercadopago`, `externalId=c4969ffa…`, `status=pending`; al abrir `/api/mercadopago/reconcile` el `updatedAt` saltó de `01:38:35.991` a `01:40:55.814`, o sea que consultó la API y aplicó la respuesta.
+- **Hallazgo de raíz**: el mapeo por `reason` dejaba TODA suscripción de MP en `unresolved`. Ahora se resuelve por monto/moneda (`12600 COP`→starter, `41960 COP`→pro). Sin esto, MP nunca habría provisionado, ni con webhooks funcionando.
+- **Corrección final**: `MP_BACK_URL` tenía prioridad sobre la URL del reconciliador; si estaba cargada en Vercel el navegador volvía a otra ruta y nadie reconciliaba. Ahora el `back_url` se arma siempre desde `APP_URL` + `/api/mercadopago/reconcile` y `MP_BACK_URL` quedó sin uso.
+- Pendiente: el otorgamiento del plan con un preapproval `authorized` real (cubierto por test, no por un pago en vivo) y el bug de `env.ts` (los tokens de prueba de MP también empiezan con `APP_USR-`).
+
 **L5** (11-dic-2026, verbatim): *«Pero, pero, peroooo ¿cómo que ocultar el botón de pago, de mercado pago? sí lo necesitamos.»*
 
 Consecuencia: **el botón de MP NO se oculta.** Se agrega una unidad nueva: reconciliación al volver del checkout (`GET /preapproval/{id}`), porque MP **no entrega webhooks** en esta app (verificado: cero peticiones en Request Logs con una suscripción de sandbox autorizada y el simulador devolviendo 502 sin llegar al borde).

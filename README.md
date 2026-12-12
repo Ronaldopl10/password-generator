@@ -68,7 +68,8 @@ Los tres planes se siembran en la base (`prisma/seed.ts`) y `/pricing` los lee c
 | Pro+ | ilimitado (`maxPasswords = -1`) | 9.99 | Mercado Pago, 41.960 COP/mes |
 
 - **Mercado Pago (COP)**: `POST /api/mercadopago/create-preference` crea una *preapproval* recurrente. Los importes en COP están fijos en el código, equivalentes a los precios USD de la tabla.
-- **Webhook**: `POST /api/webhooks/mercadopago` actualiza la `Subscription` cuando recibe un evento `preapproval` con estado `authorized`, usando `external_reference` (userId) y `reason` (nombre del plan).
+- **Webhook**: `POST /api/webhooks/mercadopago` verifica la firma `x-signature` (HMAC-SHA256 con `MP_WEBHOOK_SECRET`) y después **relee el preapproval por API**: el cuerpo del request nunca se usa como verdad. El evento verificado entra a la cola durable compartida con Dodo y el plan se resuelve por **monto y moneda** (`12.600 COP` → Starter, `41.960 COP` → Pro+), no por texto.
+- **Reconciliación al volver del checkout**: `GET /api/mercadopago/reconcile` consulta el estado del preapproval cuando el comprador vuelve de MP y aplica la respuesta. Existe porque **MP no está entregando webhooks en esta app**: el circuito no puede depender del push.
 - **Dodo Payments (USD)**: checkout, suscripción y webhook implementados. El webhook verifica la firma, encola el evento y activa el plan; lo pendiente lo recupera un drenaje por GitHub Actions. Se activa desplegando con las claves live (`DODO_ENVIRONMENT=live_mode`). Los catálogos de test y live son distintos: los `pdt_` de uno no existen en el otro.
 - **Cola y verificación**: los webhooks de Dodo se verifican por firma y se procesan a través de una cola durable; lo pendiente lo recupera un drenaje disparado por GitHub Actions, porque el cron de Vercel Hobby corre como mucho una vez por día.
 
@@ -121,7 +122,7 @@ Las capas van de arriba hacia abajo: **UI** (`components/`, `app/`) → **Server
 
 ### Limitaciones conocidas
 
-1. El webhook de Mercado Pago **no valida la firma `x-signature`**: la validación está comentada en el código.
+1. **Mercado Pago no entregó notificaciones en las pruebas (dic-2026)**: ni su simulador ni una suscripción de sandbox autorizada generaron una sola petición. Por eso el webhook (ya firmado y verificado) está acompañado por la reconciliación al volver del checkout. El momento en que un preapproval `authorized` otorga el plan está cubierto por tests pero **no se verificó todavía con un pago real**.
 2. `PasswordResetToken` **no tiene migración formal** en `prisma/migrations/`; en una base creada solo con `migrate deploy` esa tabla falta.
 3. El plan anual no está implementado: la columna `Plan.interval` está reservada y el producto anual de Dodo todavía no existe.
 4. No hay búsqueda ni filtrado del vault, ni expiración de contraseñas (`expiresAt`).
@@ -172,8 +173,9 @@ Las que el código lee explícitamente:
 | `ENCRYPTION_KEY` | Clave AES con la que se cifran las contraseñas guardadas |
 | `RESEND_API_KEY` | API key de Resend, para el email de recuperación |
 | `APP_URL` | URL base para armar el enlace de reset (`NEXT_PUBLIC_APP_URL` es el fallback) |
-| `MP_ACCESS_TOKEN` | Token de la API de Mercado Pago |
-| `MP_BACK_URL` | URL HTTPS de retorno del checkout (Mercado Pago la exige) |
+| `MP_ACCESS_TOKEN` | Token de la API de Mercado Pago. Las credenciales de prueba también empiezan con `APP_USR-`: no se distinguen por prefijo (un usuario de prueba se reconoce por `GET /users/me` → `tags: ["test_user"]`) |
+| `MP_WEBHOOK_SECRET` | Clave secreta del webhook de MP, para validar `x-signature`. Sin ella la ruta responde `503` |
+| `MP_WEBHOOK_ENFORCE` | `true` para rechazar (`401`) los webhooks con firma inválida. Apagado = modo sombra: se registran como `ignored` y se responde `200` |
 | `DODO_ENVIRONMENT` | Entorno de Dodo Payments: `test_mode` o `live_mode` |
 | `DODO_PAYMENTS_API_KEY` | API key de Dodo, con prefijo `dodo_test_` o `dodo_live_`. El modo sale del prefijo y el arranque rechaza una clave que no coincida con `DODO_ENVIRONMENT` |
 | `DODO_PAYMENTS_WEBHOOK_KEY` | Secreto de firma del endpoint de webhooks, con prefijo `whsec_` |

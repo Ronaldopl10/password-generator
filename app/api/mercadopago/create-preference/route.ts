@@ -90,22 +90,18 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: `Plan '${planName}' no válido` }, { status: 400 });
   }
 
-  // MP_BACK_URL debe ser una URL HTTPS pública válida (requerida por MP)
-  // En local usa cualquier URL HTTPS válida como placeholder
-  // La vuelta va al reconciliador: MP no entrega webhooks en esta app, así que
-  // el estado del preapproval se pregunta cuando el comprador vuelve.
-  const backUrl =
-    process.env.MP_BACK_URL ||
-    (() => {
-      const base = process.env.APP_URL || process.env.NEXT_PUBLIC_APP_URL || "";
-      return base.startsWith("https://")
-        ? `${base}/api/mercadopago/reconcile`
-        : undefined;
-    })();
+  // La vuelta SIEMPRE va al reconciliador: MP no entrega webhooks en esta app,
+  // así que el estado del preapproval se pregunta cuando el comprador vuelve.
+  // `MP_BACK_URL` no participa a propósito: si apunta a otra ruta, el circuito
+  // queda abierto (el navegador vuelve y nadie reconcilia nada).
+  const base = process.env.APP_URL || process.env.NEXT_PUBLIC_APP_URL || "";
+  const backUrl = base.startsWith("https://")
+    ? `${base}/api/mercadopago/reconcile`
+    : undefined;
 
   if (!backUrl) {
     return NextResponse.json(
-      { error: "MP_BACK_URL no configurada. Agrega una URL HTTPS válida en las variables de entorno." },
+      { error: "APP_URL no configurada. Se necesita una URL HTTPS pública para el retorno del checkout." },
       { status: 500 }
     );
   }
