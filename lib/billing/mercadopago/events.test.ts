@@ -153,7 +153,7 @@ describe("reduceMercadoPagoEvent: guardas en orden", () => {
     expect(result).toEqual({ outcome: "stale" });
   });
 
-  it("evalúa la marca de tiempo antes que la suscripción ajena", () => {
+  it("evalúa la marca de tiempo antes de mapear el status de otro preapproval", () => {
     const result = reduceMercadoPagoEvent(
       input({
         timestamp: EARLIER,
@@ -186,16 +186,38 @@ describe("reduceMercadoPagoEvent: guardas en orden", () => {
     expect(result.next?.lastEventAt).toEqual(NOW);
   });
 
-  it("ignora el evento de otra suscripción: nunca toca a este usuario", () => {
+  it("aplica el snapshot de OTRO preapproval del mismo usuario: los checkouts repetidos no bloquean el pago", () => {
+    // Caso H1: el usuario abrió el checkout dos veces y pagó el primero, así
+    // que la fila apunta al segundo (abandonado). Para MP la identidad es
+    // `external_reference` (este usuario), no el id: el snapshot autorizado que
+    // la API reporta se aplica igual, y la fila adopta el preapproval pagado.
+    const current = paidState({
+      externalId: "preapproval_abandonado",
+      planName: null,
+      status: "pending",
+      currentPeriodEnd: null,
+      lastEventAt: EARLIER,
+    });
+
     const result = reduceMercadoPagoEvent(
-      input({ snapshot: snapshot({ id: "preapproval_otra", status: "cancelled" }) }),
-      paidState(),
+      input({
+        planName: "starter",
+        snapshot: snapshot({
+          id: "preapproval_pagado",
+          externalReference: "user_123",
+          status: "authorized",
+        }),
+      }),
+      current,
       NOW,
       planIds()
     );
 
-    expect(result).toEqual({ outcome: "ignored" });
-    expect(result.next).toBeUndefined();
+    expect(result.outcome).toBe("applied");
+    expect(result.next?.externalId).toBe("preapproval_pagado");
+    expect(result.next?.status).toBe("active");
+    expect(result.next?.planName).toBe("starter");
+    expect(result.next?.currentPeriodEnd).toEqual(new Date(NEXT_BILLING));
   });
 
   it("un usuario sin id externo adopta el id del snapshot", () => {

@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest";
 
-import { fetchPreapproval } from "@/lib/billing/mercadopago/client";
+import {
+  fetchPreapproval,
+  searchPreapprovalsByExternalReference,
+} from "@/lib/billing/mercadopago/client";
 
 /**
  * Segundo portón del webhook de Mercado Pago: el body que llegó por el request
@@ -415,6 +418,302 @@ describe("fetchPreapproval: el token no se filtra", () => {
       expect(serialized).not.toContain(TOKEN);
       expect(serialized).not.toContain("APP_USR-");
       expect(serialized).not.toContain(TOKEN.slice(0, 20));
+    }
+  });
+});
+
+/**
+ * Búsqueda por usuario (`GET /preapproval/search`).
+ *
+ * Mercado Pago identifica al dueño de un preapproval por `external_reference`
+ * (el userId que manda nuestro checkout), no por el id del preapproval: un
+ * usuario puede tener varios por checkouts repetidos. Por eso el `externalId`
+ * guardado es sólo una pista y esta búsqueda es la fuente de verdad.
+ */
+const OTHER_ID = "9f1a2b3c4d5e6f708192a3b4";
+
+/** Un elemento de `results`, con la forma que devuelve MP. */
+function searchItem(overrides: Record<string, unknown> = {}) {
+  return {
+    id: ID,
+    status: "authorized",
+    external_reference: "user_123",
+    reason: "IronKey Starter - $2.99 USD/month",
+    preapproval_plan_id: "2c4f9e1a7b3d4c5e6f708199",
+    auto_recurring: {
+      transaction_amount: 12600,
+      currency_id: "COP",
+      frequency: 1,
+      frequency_type: "months",
+    },
+    next_billing_date: "2026-12-04T12:00:00.000-04:00",
+    date_created: "2026-12-01T10:00:00.000-04:00",
+    ...overrides,
+  };
+}
+
+/** Respuesta completa de la búsqueda, con los `results` que diga el test. */
+function searchBody(results: unknown[]): Record<string, unknown> {
+  return {
+    paging: { total: results.length, limit: 10, offset: 0 },
+    results,
+  };
+}
+
+describe("searchPreapprovalsByExternalReference: request", () => {
+  it("pega en {baseUrl}/preapproval/search con external_reference y el Bearer del token", async () => {
+    const { fetchImpl, calls } = recordFetch(() => jsonResponse(searchBody([])));
+
+    await searchPreapprovalsByExternalReference("user_123", {
+      accessToken: TOKEN,
+      fetchImpl,
+    });
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0].url).toBe(
+      `${DEFAULT_BASE_URL}/preapproval/search?external_reference=user_123&limit=10`
+    );
+    expect(calls[0].init?.method).toBe("GET");
+    expect(headersOf(calls[0].init).authorization).toBe(`Bearer ${TOKEN}`);
+  });
+
+  it("escapa la referencia y usa el `limit` que se le pida", async () => {
+    const { fetchImpl, calls } = recordFetch(() => jsonResponse(searchBody([])));
+
+    await searchPreapprovalsByExternalReference("user 12/3#4", {
+      accessToken: TOKEN,
+      fetchImpl,
+      limit: 3,
+    });
+
+    expect(calls[0].url).toBe(
+      `${DEFAULT_BASE_URL}/preapproval/search?external_reference=user%2012%2F3%234&limit=3`
+    );
+  });
+
+  it("respeta un baseUrl propio y no deja barras dobles al final", async () => {
+    const { fetchImpl, calls } = recordFetch(() => jsonResponse(searchBody([])));
+
+    await searchPreapprovalsByExternalReference("user_123", {
+      accessToken: TOKEN,
+      fetchImpl,
+      baseUrl: "https://api.example.com/",
+    });
+
+    expect(calls[0].url).toBe(
+      "https://api.example.com/preapproval/search?external_reference=user_123&limit=10"
+    );
+  });
+});
+
+describe("searchPreapprovalsByExternalReference: mapeo de la respuesta", () => {
+  it("normaliza cada preapproval y descarta los que no se pueden leer", async () => {
+    const { fetchImpl } = recordFetch(() =>
+      jsonResponse(
+        searchBody([
+          searchItem(),
+          null,
+          "basura",
+          { status: "authorized" },
+          searchItem({ id: OTHER_ID, status: "pending" }),
+        ])
+      )
+    );
+
+    const result = await searchPreapprovalsByExternalReference("user_123", {
+      accessToken: TOKEN,
+      fetchImpl,
+    });
+
+    expect(result).toEqual({
+      ok: true,
+      preapprovals: [
+        {
+          id: ID,
+          status: "authorized",
+          externalReference: "user_123",
+          reason: "IronKey Starter - $2.99 USD/month",
+          preapprovalPlanId: "2c4f9e1a7b3d4c5e6f708199",
+          transactionAmount: 12600,
+          currencyId: "COP",
+          frequency: 1,
+          frequencyType: "months",
+          nextBillingDate: "2026-12-04T12:00:00.000-04:00",
+        },
+        {
+          id: OTHER_ID,
+          status: "pending",
+          externalReference: "user_123",
+          reason: "IronKey Starter - $2.99 USD/month",
+          preapprovalPlanId: "2c4f9e1a7b3d4c5e6f708199",
+          transactionAmount: 12600,
+          currencyId: "COP",
+          frequency: 1,
+          frequencyType: "months",
+          nextBillingDate: "2026-12-04T12:00:00.000-04:00",
+        },
+      ],
+    });
+  });
+
+  it("un 200 sin resultados es una lista vacía, no un fallo", async () => {
+    const { fetchImpl } = recordFetch(() => jsonResponse(searchBody([])));
+
+    await expect(
+      searchPreapprovalsByExternalReference("user_123", {
+        accessToken: TOKEN,
+        fetchImpl,
+      })
+    ).resolves.toEqual({ ok: true, preapprovals: [] });
+  });
+
+  it("ordena el más reciente primero según `date_created`, sin tocar el orden de los que no traen fecha", async () => {
+    const { fetchImpl } = recordFetch(() =>
+      jsonResponse(
+        searchBody([
+          searchItem({ id: "viejo", date_created: "2026-11-01T10:00:00.000-04:00" }),
+          searchItem({ id: "sin_fecha", date_created: undefined }),
+          searchItem({ id: "nuevo", date_created: "2026-12-01T10:00:00.000-04:00" }),
+        ])
+      )
+    );
+
+    const result = await searchPreapprovalsByExternalReference("user_123", {
+      accessToken: TOKEN,
+      fetchImpl,
+    });
+
+    expect(result.ok && result.preapprovals.map((item) => item.id)).toEqual([
+      "nuevo",
+      "viejo",
+      "sin_fecha",
+    ]);
+  });
+});
+
+describe("searchPreapprovalsByExternalReference: status HTTP", () => {
+  it.each([401, 403])("%i es unauthorized", async (status) => {
+    const { fetchImpl } = recordFetch(() => jsonResponse({ message: "no" }, status));
+
+    await expect(
+      searchPreapprovalsByExternalReference("user_123", {
+        accessToken: TOKEN,
+        fetchImpl,
+      })
+    ).resolves.toEqual({ ok: false, reason: "unauthorized" });
+  });
+
+  it.each([404, 500, 429])(
+    "%i es http_error: acá un 404 no significa `not_found`",
+    async (status) => {
+      const { fetchImpl } = recordFetch(() => jsonResponse({}, status));
+
+      await expect(
+        searchPreapprovalsByExternalReference("user_123", {
+          accessToken: TOKEN,
+          fetchImpl,
+        })
+      ).resolves.toEqual({ ok: false, reason: "http_error" });
+    }
+  );
+
+  it("un fetch que rechaza es network_error y no tira", async () => {
+    const { fetchImpl } = recordFetch(() => Promise.reject(new Error("sin red")));
+
+    await expect(
+      searchPreapprovalsByExternalReference("user_123", {
+        accessToken: TOKEN,
+        fetchImpl,
+      })
+    ).resolves.toEqual({ ok: false, reason: "network_error" });
+  });
+});
+
+describe("searchPreapprovalsByExternalReference: respuestas inválidas", () => {
+  it("un body que no es JSON es invalid_response", async () => {
+    const { fetchImpl } = recordFetch(() => new Response("<html>502</html>"));
+
+    await expect(
+      searchPreapprovalsByExternalReference("user_123", {
+        accessToken: TOKEN,
+        fetchImpl,
+      })
+    ).resolves.toEqual({ ok: false, reason: "invalid_response" });
+  });
+
+  it.each([
+    "null",
+    "[]",
+    '"authorized"',
+    "{}",
+    '{"results":{}}',
+    '{"results":null}',
+  ])("un body sin array `results` (%s) es invalid_response", async (body) => {
+    const { fetchImpl } = recordFetch(() => new Response(body));
+
+    await expect(
+      searchPreapprovalsByExternalReference("user_123", {
+        accessToken: TOKEN,
+        fetchImpl,
+      })
+    ).resolves.toEqual({ ok: false, reason: "invalid_response" });
+  });
+});
+
+describe("searchPreapprovalsByExternalReference: configuración", () => {
+  it("sin access token es not_configured y no llama a fetch", async () => {
+    const { fetchImpl, calls } = recordFetch(() => jsonResponse(searchBody([])));
+
+    await expect(
+      searchPreapprovalsByExternalReference("user_123", {
+        accessToken: "   ",
+        fetchImpl,
+      })
+    ).resolves.toEqual({ ok: false, reason: "not_configured" });
+    expect(calls).toHaveLength(0);
+  });
+
+  it("sin external_reference no consulta la cuenta entera", async () => {
+    const { fetchImpl, calls } = recordFetch(() => jsonResponse(searchBody([])));
+
+    for (const reference of ["", "   "]) {
+      await expect(
+        searchPreapprovalsByExternalReference(reference, {
+          accessToken: TOKEN,
+          fetchImpl,
+        })
+      ).resolves.toEqual({ ok: false, reason: "not_configured" });
+    }
+
+    expect(calls).toHaveLength(0);
+  });
+});
+
+describe("searchPreapprovalsByExternalReference: el token no se filtra", () => {
+  it("ningún error incluye el access token", async () => {
+    const runs: Array<() => Promise<unknown>> = [
+      () =>
+        searchPreapprovalsByExternalReference("user_123", {
+          accessToken: TOKEN,
+          fetchImpl: recordFetch(() => jsonResponse({}, 500)).fetchImpl,
+        }),
+      () =>
+        searchPreapprovalsByExternalReference("user_123", {
+          accessToken: TOKEN,
+          fetchImpl: recordFetch(() => jsonResponse({}, 401)).fetchImpl,
+        }),
+      () =>
+        searchPreapprovalsByExternalReference("user_123", {
+          accessToken: TOKEN,
+          fetchImpl: recordFetch(() => new Response("no es json")).fetchImpl,
+        }),
+    ];
+
+    for (const run of runs) {
+      const serialized = JSON.stringify(await run());
+
+      expect(serialized).not.toContain(TOKEN);
+      expect(serialized).not.toContain("APP_USR-");
     }
   });
 });

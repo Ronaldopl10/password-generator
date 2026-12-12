@@ -32,8 +32,9 @@ export const dynamic = "force-dynamic";
  * Se autentica igual que el drenaje de la cola de Dodo: sin secreto
  * configurado no se ejecuta nada (503, nunca modo abierto).
  *
- * Nunca aplica un evento de un request: el estado lo dicta `GET
- * /preapproval/{id}` de Mercado Pago. Acá sólo hay un `Bearer` y una consulta.
+ * Nunca aplica un evento de un request: el estado lo dicta la búsqueda de los
+ * preapprovals del usuario en Mercado Pago (`external_reference`). Acá sólo hay
+ * un `Bearer` y una consulta.
  */
 
 const LOG_PREFIX = "[billing reconcile]";
@@ -70,29 +71,24 @@ function sweepDeps(config: MercadoPagoConfig, now: Date): SweepDeps {
         where: {
           provider: MERCADOPAGO_PROVIDER,
           status: "pending",
-          externalId: { not: null },
         },
         // Primero lo que lleva más tiempo esperando: un `pending` viejo es el
         // que más chances tiene de ser un pago que nunca se aplicó.
         orderBy: { updatedAt: "asc" },
         take: limit,
-        select: { userId: true, externalId: true },
+        select: { userId: true },
       });
 
-      // El `where` ya excluye los nulos; se descartan igual en el mapeo para
-      // que el tipo del candidato sea `string` sin aserciones.
-      return rows.flatMap((row) =>
-        row.externalId === null
-          ? []
-          : [{ userId: row.userId, externalId: row.externalId }]
-      );
+      // No se filtra por `externalId`: la identidad se resuelve buscando los
+      // preapprovals del usuario, así que una fila sin esa pista (la escritura
+      // de identidad del checkout puede fallar) también se reconcilia.
+      return rows.map((row) => ({ userId: row.userId }));
     },
 
     reconcile(candidate: SweepCandidate) {
       return reconcileMercadoPagoPreapproval({
         // El candidato sale de una fila con `provider` = mercadopago.
         provider: MERCADOPAGO_PROVIDER,
-        externalId: candidate.externalId,
         userId: candidate.userId,
         store: prismaSubscriptionStore,
         accessToken: config.accessToken,

@@ -6,18 +6,25 @@ import { prismaSubscriptionStore } from "@/lib/billing/dodo/provision-prisma";
 import { toPreapprovalSnapshot } from "@/lib/billing/mercadopago/client";
 import { MERCADOPAGO_PROVIDER } from "@/lib/billing/mercadopago/events";
 import { mercadoPagoStrategy } from "@/lib/billing/mercadopago/provision";
+import { getSession } from "@/lib/get-session";
 import { prisma } from "@/lib/prisma";
 
 const MP_ACCESS_TOKEN = process.env.MP_ACCESS_TOKEN;
 
 /**
- * Deja la identidad del preapproval en la fila de suscripción del usuario.
+ * Deja `provider` y la pista del preapproval en la fila del usuario.
+ *
+ * La reconciliación **no** depende de este valor: la identidad en MP es
+ * `external_reference` (el usuario) y el estado se busca por ahí. Lo que sí
+ * necesita el write es `provider`: es el filtro con el que el barrido encuentra
+ * las suscripciones `pending` de MP y con el que el reconciliador decide si le
+ * corresponde actuar. El `externalId` se guarda como dato de diagnóstico.
  *
  * `applyEventToStore` sólo escribe cuando el reducer resuelve un plan, y eso no
- * pasa con el preapproval recién creado (todavía `pending`): sin este write la
- * vuelta del checkout no tendría `externalId` que consultar. Sólo agrega
- * identidad: **no** toca `planId`, `status` ni `lastEventAt` de una fila que ya
- * existe. Sin fila se crea con el plan free, igual que en el registro.
+ * pasa con el preapproval recién creado (todavía `pending`), así que sin este
+ * write una fila nueva quedaría sin proveedor. Sólo agrega identidad: **no**
+ * toca `planId`, `status` ni `lastEventAt` de una fila que ya existe. Sin fila
+ * se crea con el plan free, igual que en el registro.
  */
 async function persistPreapprovalIdentity(
   userId: string,
@@ -71,13 +78,24 @@ async function persistPreapprovalIdentity(
 }
 
 export async function POST(req: NextRequest) {
+  // El usuario sale de la sesión, NUNCA del body: este endpoint escribe
+  // identidad en `Subscription`, así que un request anónimo no puede tocar la
+  // fila de otra persona. El body puede seguir mandando `userId` (el
+  // componente cliente lo hace); se ignora.
+  const session = await getSession();
+  const userId = session?.user?.id;
+
+  if (!userId) {
+    return NextResponse.json({ error: "unauthorized" }, { status: 401 });
+  }
+
   if (!MP_ACCESS_TOKEN) {
     return NextResponse.json({ error: "No access token" }, { status: 500 });
   }
 
   const body = await req.json();
-  // Espera: { planName: string, userId: string, email: string }
-  const { planName, userId, email } = body;
+  // Espera: { planName: string, email: string } (+ `userId`, que se ignora)
+  const { planName, email } = body;
 
   // Precios en COP equivalentes a USD (1 USD ≈ 4,200 COP — ajusta si cambia el tipo de cambio)
   const PLAN_PRICES: Record<string, { amount: number; label: string }> = {
@@ -149,9 +167,10 @@ export async function POST(req: NextRequest) {
   }
 
   // La respuesta de creación tiene la misma forma que la de lectura: se guarda
-  // el preapproval recién creado (`provider` + `externalId`) para que la vuelta
-  // del checkout tenga qué reconciliar. Un fallo acá no puede romper la compra:
-  // el usuario igual tiene que salir al checkout.
+  // el preapproval recién creado (`provider` + `externalId`) para que el barrido
+  // encuentre la fila y para tener el id a mano como pista. La reconciliación
+  // busca por usuario, así que un fallo acá no rompe la compra: el usuario igual
+  // tiene que salir al checkout.
   const snapshot = toPreapprovalSnapshot(data);
 
   if (snapshot !== null) {

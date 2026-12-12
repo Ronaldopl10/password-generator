@@ -7,8 +7,15 @@
  * nunca se otorga aunque el pago esté autorizado.
  *
  * Este barrido cierra ese hueco sin depender del navegador: pide los candidatos
- * (provider `mercadopago`, status `pending`, con `externalId`) y los reconcilia
- * contra la API de MP con la misma orquestación de siempre.
+ * (provider `mercadopago`, status `pending`) y los reconcilia contra la API de
+ * MP con la misma orquestación de siempre.
+ *
+ * El candidato es **sólo el usuario**: la identidad de la suscripción en MP es
+ * `external_reference`, no el id del preapproval, así que el reconciliador
+ * busca todos sus preapprovals y aplica el que la API reporte como autorizado.
+ * Por eso una fila sin `externalId` guardado también entra al barrido: ese dato
+ * es una pista, y su escritura en el checkout puede fallar sin dejar sin plan a
+ * quien pagó.
  *
  * Puro: sin prisma, sin red, sin `process.env` y sin logs. Todo entra inyectado
  * (`findCandidates`, `reconcile`, `now`), así que se prueba con deps falsas.
@@ -19,15 +26,18 @@
 
 import type { ReconcileResult } from "./reconcile";
 
-/** Un candidato a reconciliar: la suscripción `pending` de un usuario. */
+/**
+ * Un candidato a reconciliar: la suscripción `pending` de un usuario.
+ *
+ * No lleva el preapproval: se resuelve buscando los del usuario en MP.
+ */
 export interface SweepCandidate {
   userId: string;
-  externalId: string;
 }
 
 /** Todo lo que el barrido necesita, inyectado por el llamador. */
 export interface SweepDeps {
-  /** Hasta `limit` candidatos: provider mercadopago, status pending, externalId no nulo. */
+  /** Hasta `limit` candidatos: provider mercadopago, status pending. */
   findCandidates(limit: number, now: Date): Promise<SweepCandidate[]>;
   /** Reconcilia un candidato; se inyecta para testear sin red ni prisma. */
   reconcile(candidate: SweepCandidate): Promise<ReconcileResult>;

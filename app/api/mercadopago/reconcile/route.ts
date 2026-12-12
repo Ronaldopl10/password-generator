@@ -18,9 +18,9 @@ export const dynamic = "force-dynamic";
  * Mercado Pago **no entrega webhooks** en esta app, así que el cierre del
  * circuito es este retorno: MP redirige el **navegador** del comprador al
  * `back_url`, por eso el método es `GET` y no una API JSON. Acá se pregunta el
- * estado del preapproval por API (`GET /preapproval/{id}`) y se aplica por el
- * mismo camino que el drenaje de la cola; la decisión vive en
- * `lib/billing/mercadopago/reconcile.ts`.
+ * estado de la suscripción por API —buscando los preapprovals del **usuario**,
+ * no un id guardado— y se aplica por el mismo camino que el drenaje de la cola;
+ * la decisión vive en `lib/billing/mercadopago/reconcile.ts`.
  *
  * Es un retorno de usuario, no una API: pase lo que pase se redirige, para que
  * un fallo de MP nunca deje al comprador en una pantalla de error. Nunca se
@@ -42,12 +42,12 @@ export async function GET(req: NextRequest) {
     return NextResponse.redirect(new URL("/login", req.url));
   }
 
-  let subscription: { provider: string | null; externalId: string | null } | null;
+  let subscription: { provider: string | null } | null;
 
   try {
     subscription = await prisma.subscription.findUnique({
       where: { userId },
-      select: { provider: true, externalId: true },
+      select: { provider: true },
     });
   } catch (error) {
     console.error(`${LOG_PREFIX} could not read subscription`, {
@@ -61,11 +61,8 @@ export async function GET(req: NextRequest) {
     return backHome(req);
   }
 
-  if (!subscription.externalId?.trim()) {
-    // Con fila pero sin preapproval guardado tampoco hay nada que consultar:
-    // la identidad la escribe el checkout (`create-preference`).
-    return backHome(req);
-  }
+  // Una fila sin `externalId` también se reconcilia: la búsqueda es por usuario
+  // (`external_reference`), así que el id guardado dejó de ser requisito.
 
   let config: ReturnType<typeof readMercadoPagoConfig>;
 
@@ -88,9 +85,8 @@ export async function GET(req: NextRequest) {
 
   try {
     const result = await reconcileMercadoPagoPreapproval({
-      externalId: subscription.externalId,
-      provider: subscription.provider,
       userId,
+      provider: subscription.provider,
       store: prismaSubscriptionStore,
       accessToken: config.accessToken,
       now: new Date(),

@@ -23,7 +23,7 @@ import {
 const NOW = new Date("2026-12-12T12:00:00.000Z");
 
 function candidate(n: number): SweepCandidate {
-  return { userId: `user_${n}`, externalId: `preapproval_${n}` };
+  return { userId: `user_${n}` };
 }
 
 /** Store falso: devuelve lo que diga el test y registra cómo se lo llamó. */
@@ -68,7 +68,7 @@ describe("sweepPendingMercadoPago: conteos", () => {
       [candidate(1), candidate(2), candidate(3), candidate(4), candidate(5)],
       {
         user_1: { status: "applied" },
-        user_2: { status: "skipped", reason: "missing_external_id" },
+        user_2: { status: "skipped", reason: "not_mercadopago" },
         user_3: { status: "no_change", reason: "stale" },
         user_4: { status: "unavailable", reason: "network_error" },
         user_5: { status: "applied" },

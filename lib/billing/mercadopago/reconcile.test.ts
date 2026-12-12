@@ -12,30 +12,38 @@ import { reconcileMercadoPagoPreapproval } from "@/lib/billing/mercadopago/recon
 
 /**
  * Reconciliación al volver del checkout: Mercado Pago **no entrega webhooks**
- * en esta app, así que el estado del preapproval se pregunta por API cuando el
- * comprador vuelve del checkout.
+ * en esta app, así que el estado de la suscripción se pregunta por API cuando
+ * el comprador vuelve del checkout.
+ *
+ * La consulta es `GET /preapproval/search?external_reference=<userId>`: para MP
+ * la identidad del dueño es `external_reference`, no el id del preapproval. Un
+ * usuario puede tener varios preapprovals (checkouts repetidos) y el que manda
+ * es el que la API reporta como autorizado; el `externalId` guardado es sólo
+ * una pista.
  *
  * Todo se ejercita contra un `fetch` falso inyectado y un `SubscriptionStore`
  * escrito a mano: ningún test toca la red, prisma ni la hora real. Lo que se
- * observa es el resultado devuelto, cuántas veces se llamó a MP y si se
- * intentó escribir en la suscripción.
+ * observa es el resultado devuelto, cuántas veces se llamó a MP, qué se pidió y
+ * si se intentó escribir en la suscripción.
  */
 
 const NOW = new Date("2026-12-11T12:00:00.000Z");
-const LATER = new Date("2026-12-10T12:00:00.000Z");
+const EARLIER = new Date("2026-12-10T12:00:00.000Z");
 const NEXT_BILLING = "2027-01-11T12:00:00.000Z";
 const PREAPPROVAL_ID = "2c4f9e1a7b3d4c5e6f708192";
+const ABANDONED_ID = "9f1a2b3c4d5e6f708192a3b4";
+const USER_ID = "user_1";
 const TOKEN = "APP_USR-1234567890123456-120414-abc123def456-987654321";
 
-/** Respuesta de MP (`GET /preapproval/{id}`, misma forma que la de creación). */
+/** Un preapproval tal como lo devuelve MP (`results[]` de la búsqueda). */
 function preapprovalBody(
   overrides: Record<string, unknown> = {}
 ): Record<string, unknown> {
   return {
     id: PREAPPROVAL_ID,
     status: "authorized",
-    external_reference: "user_1",
-    reason: "Starter",
+    external_reference: USER_ID,
+    reason: "IronKey Starter - $2.99 USD/month",
     preapproval_plan_id: "2c4f9e1a7b3d4c5e6f708199",
     auto_recurring: {
       transaction_amount: 12600,
@@ -44,7 +52,18 @@ function preapprovalBody(
       frequency_type: "months",
     },
     next_billing_date: NEXT_BILLING,
+    date_created: "2026-12-09T12:00:00.000Z",
     ...overrides,
+  };
+}
+
+/** Respuesta completa de `GET /preapproval/search`. */
+function searchBody(
+  results: unknown[]
+): Record<string, unknown> {
+  return {
+    paging: { total: results.length, limit: 10, offset: 0 },
+    results,
   };
 }
 
@@ -155,17 +174,28 @@ function jsonResponse(body: unknown, status = 200): Response {
   });
 }
 
+/** Fila `pending` con la pista del checkout abandonado, como queda en la base. */
+function pendingRow(overrides: Partial<CurrentState> = {}): CurrentState {
+  return state({
+    provider: MERCADOPAGO_PROVIDER,
+    externalId: ABANDONED_ID,
+    planName: "free",
+    status: "pending",
+    lastEventAt: EARLIER,
+    ...overrides,
+  });
+}
+
 describe("reconcileMercadoPagoPreapproval: se saltea", () => {
   it("no consulta MP para una suscripción de otra pasarela", async () => {
     const store = new MemoryStore({
       user_1: state({ provider: "dodo", externalId: "sub_123" }),
     });
-    const mp = recordFetch(() => jsonResponse(preapprovalBody()));
+    const mp = recordFetch(() => jsonResponse(searchBody([preapprovalBody()])));
 
     const result = await reconcileMercadoPagoPreapproval({
-      externalId: PREAPPROVAL_ID,
+      userId: USER_ID,
       provider: "dodo",
-      userId: "user_1",
       store,
       accessToken: TOKEN,
       fetchImpl: mp.fetchImpl,
@@ -175,29 +205,6 @@ describe("reconcileMercadoPagoPreapproval: se saltea", () => {
     expect(result).toEqual({ status: "skipped", reason: "not_mercadopago" });
     expect(mp.calls).toHaveLength(0);
     expect(store.observedWrites).toHaveLength(0);
-  });
-
-  it("no consulta MP sin `externalId` guardado", async () => {
-    for (const externalId of [null, "", "   "]) {
-      const store = new MemoryStore({
-        user_1: state({ provider: MERCADOPAGO_PROVIDER }),
-      });
-      const mp = recordFetch(() => jsonResponse(preapprovalBody()));
-
-      const result = await reconcileMercadoPagoPreapproval({
-        externalId,
-        provider: MERCADOPAGO_PROVIDER,
-        userId: "user_1",
-        store,
-        accessToken: TOKEN,
-        fetchImpl: mp.fetchImpl,
-        now: NOW,
-      });
-
-      expect(result).toEqual({ status: "skipped", reason: "missing_external_id" });
-      expect(mp.calls).toHaveLength(0);
-      expect(store.observedWrites).toHaveLength(0);
-    }
   });
 });
 
@@ -213,19 +220,20 @@ describe("reconcileMercadoPagoPreapproval: MP no responde", () => {
           throw new TypeError("fetch failed");
         },
       },
-      { reason: "not_found", respond: () => jsonResponse({}, 404) },
       { reason: "unauthorized", respond: () => jsonResponse({}, 401) },
+      { reason: "http_error", respond: () => jsonResponse({}, 500) },
+      { reason: "http_error", respond: () => jsonResponse({}, 429) },
       { reason: "invalid_response", respond: () => jsonResponse("basura") },
+      { reason: "invalid_response", respond: () => jsonResponse({ paging: {} }) },
     ];
 
     for (const testCase of cases) {
-      const store = new MemoryStore();
+      const store = new MemoryStore({ user_1: pendingRow() });
       const mp = recordFetch(testCase.respond);
 
       const result = await reconcileMercadoPagoPreapproval({
-        externalId: PREAPPROVAL_ID,
+        userId: USER_ID,
         provider: MERCADOPAGO_PROVIDER,
-        userId: "user_1",
         store,
         accessToken: TOKEN,
         fetchImpl: mp.fetchImpl,
@@ -235,20 +243,36 @@ describe("reconcileMercadoPagoPreapproval: MP no responde", () => {
       expect(result).toEqual({ status: "unavailable", reason: testCase.reason });
       expect(mp.calls).toHaveLength(1);
       expect(store.observedWrites).toHaveLength(0);
-      expect(store.subscriptions.has("user_1")).toBe(false);
+      expect(store.subscriptions.get(USER_ID)).toEqual(pendingRow());
     }
   });
 });
 
-describe("reconcileMercadoPagoPreapproval: snapshot autorizado", () => {
-  it("aplica el plan y guarda proveedor, preapproval y fin de período", async () => {
-    const store = new MemoryStore();
-    const mp = recordFetch(() => jsonResponse(preapprovalBody()));
+describe("reconcileMercadoPagoPreapproval: elección del preapproval", () => {
+  it("aplica el autorizado aunque la fila apunte al checkout abandonado (H1)", async () => {
+    // El usuario abrió el checkout dos veces y pagó el primero. El segundo
+    // (abandonado) es el más nuevo y es el que quedó en `externalId`.
+    const store = new MemoryStore({ user_1: pendingRow() });
+    const mp = recordFetch(() =>
+      jsonResponse(
+        searchBody([
+          preapprovalBody({
+            id: ABANDONED_ID,
+            status: "pending",
+            date_created: "2026-12-10T12:00:00.000Z",
+          }),
+          preapprovalBody({
+            id: PREAPPROVAL_ID,
+            status: "authorized",
+            date_created: "2026-12-09T12:00:00.000Z",
+          }),
+        ])
+      )
+    );
 
     const result = await reconcileMercadoPagoPreapproval({
-      externalId: PREAPPROVAL_ID,
+      userId: USER_ID,
       provider: MERCADOPAGO_PROVIDER,
-      userId: "user_1",
       store,
       accessToken: TOKEN,
       fetchImpl: mp.fetchImpl,
@@ -257,10 +281,11 @@ describe("reconcileMercadoPagoPreapproval: snapshot autorizado", () => {
 
     expect(result).toEqual({ status: "applied" });
     expect(mp.calls).toHaveLength(1);
-    expect(mp.calls[0]).toContain(`/preapproval/${PREAPPROVAL_ID}`);
+    expect(mp.calls[0]).toContain("/preapproval/search");
+    expect(mp.calls[0]).toContain(`external_reference=${USER_ID}`);
     expect(store.observedWrites).toHaveLength(1);
 
-    const subscription = store.subscriptions.get("user_1");
+    const subscription = store.subscriptions.get(USER_ID);
 
     expect(subscription?.provider).toBe(MERCADOPAGO_PROVIDER);
     expect(subscription?.externalId).toBe(PREAPPROVAL_ID);
@@ -269,6 +294,126 @@ describe("reconcileMercadoPagoPreapproval: snapshot autorizado", () => {
     expect(subscription?.currentPeriodEnd).toEqual(new Date(NEXT_BILLING));
     expect(subscription?.cancelAtPeriodEnd).toBe(false);
     expect(subscription?.lastEventAt).toEqual(NOW);
+  });
+
+  it("prefiere el autorizado aunque haya pendings más nuevos", async () => {
+    const store = new MemoryStore({ user_1: pendingRow() });
+    const mp = recordFetch(() =>
+      jsonResponse(
+        searchBody([
+          preapprovalBody({
+            id: "pending_nuevo_1",
+            status: "pending",
+            date_created: "2026-12-11T09:00:00.000Z",
+          }),
+          preapprovalBody({
+            id: PREAPPROVAL_ID,
+            status: "authorized",
+            date_created: "2026-12-09T12:00:00.000Z",
+          }),
+          preapprovalBody({
+            id: "pending_nuevo_2",
+            status: "pending",
+            date_created: "2026-12-11T10:00:00.000Z",
+          }),
+        ])
+      )
+    );
+
+    const result = await reconcileMercadoPagoPreapproval({
+      userId: USER_ID,
+      provider: MERCADOPAGO_PROVIDER,
+      store,
+      accessToken: TOKEN,
+      fetchImpl: mp.fetchImpl,
+      now: NOW,
+    });
+
+    expect(result).toEqual({ status: "applied" });
+    expect(store.subscriptions.get(USER_ID)?.externalId).toBe(PREAPPROVAL_ID);
+    expect(store.subscriptions.get(USER_ID)?.status).toBe("active");
+    expect(store.subscriptions.get(USER_ID)?.planName).toBe("starter");
+  });
+
+  it("con sólo pendings aplica el más reciente y no otorga el plan", async () => {
+    const store = new MemoryStore({ user_1: pendingRow() });
+    const mp = recordFetch(() =>
+      jsonResponse(
+        searchBody([
+          preapprovalBody({
+            id: PREAPPROVAL_ID,
+            status: "pending",
+            next_billing_date: null,
+            date_created: "2026-12-09T12:00:00.000Z",
+          }),
+          preapprovalBody({
+            id: ABANDONED_ID,
+            status: "pending",
+            next_billing_date: null,
+            date_created: "2026-12-10T12:00:00.000Z",
+          }),
+        ])
+      )
+    );
+
+    const result = await reconcileMercadoPagoPreapproval({
+      userId: USER_ID,
+      provider: MERCADOPAGO_PROVIDER,
+      store,
+      accessToken: TOKEN,
+      fetchImpl: mp.fetchImpl,
+      now: NOW,
+    });
+
+    expect(result).toEqual({ status: "applied" });
+    expect(store.subscriptions.get(USER_ID)?.externalId).toBe(ABANDONED_ID);
+    expect(store.subscriptions.get(USER_ID)?.status).toBe("pending");
+    expect(store.subscriptions.get(USER_ID)?.planName).toBe("free");
+  });
+
+  it("no escribe nada si MP no devuelve ningún preapproval", async () => {
+    const store = new MemoryStore({ user_1: pendingRow() });
+    const mp = recordFetch(() => jsonResponse(searchBody([])));
+
+    const result = await reconcileMercadoPagoPreapproval({
+      userId: USER_ID,
+      provider: MERCADOPAGO_PROVIDER,
+      store,
+      accessToken: TOKEN,
+      fetchImpl: mp.fetchImpl,
+      now: NOW,
+    });
+
+    expect(result).toEqual({ status: "no_change", reason: "no_preapprovals" });
+    expect(mp.calls).toHaveLength(1);
+    expect(store.observedWrites).toHaveLength(0);
+    expect(store.subscriptions.get(USER_ID)).toEqual(pendingRow());
+  });
+
+  it("descarta los resultados que no son un preapproval", async () => {
+    const store = new MemoryStore({ user_1: pendingRow() });
+    const mp = recordFetch(() =>
+      jsonResponse(
+        searchBody([
+          null,
+          "basura",
+          { status: "authorized" },
+          preapprovalBody({ id: PREAPPROVAL_ID, status: "authorized" }),
+        ])
+      )
+    );
+
+    const result = await reconcileMercadoPagoPreapproval({
+      userId: USER_ID,
+      provider: MERCADOPAGO_PROVIDER,
+      store,
+      accessToken: TOKEN,
+      fetchImpl: mp.fetchImpl,
+      now: NOW,
+    });
+
+    expect(result).toEqual({ status: "applied" });
+    expect(store.subscriptions.get(USER_ID)?.externalId).toBe(PREAPPROVAL_ID);
   });
 });
 
@@ -284,16 +429,15 @@ describe("reconcileMercadoPagoPreapproval: sin cambios", () => {
         planName: "starter",
         status: "pending",
         currentPeriodEnd: new Date(NEXT_BILLING),
-        lastEventAt: LATER,
+        lastEventAt: EARLIER,
       }),
     });
     const mp = recordFetch(() =>
-      jsonResponse(preapprovalBody({ status: "pending" }))
+      jsonResponse(searchBody([preapprovalBody({ status: "pending" })]))
     );
     const deps = {
-      externalId: PREAPPROVAL_ID,
+      userId: USER_ID,
       provider: MERCADOPAGO_PROVIDER,
-      userId: "user_1",
       store,
       accessToken: TOKEN,
       fetchImpl: mp.fetchImpl,
@@ -304,16 +448,16 @@ describe("reconcileMercadoPagoPreapproval: sin cambios", () => {
 
     expect(first).toEqual({ status: "applied" });
     expect(store.observedWrites).toHaveLength(1);
-    expect(store.subscriptions.get("user_1")?.status).toBe("pending");
-    expect(store.subscriptions.get("user_1")?.planName).toBe("starter");
-    expect(store.subscriptions.get("user_1")?.lastEventAt).toEqual(NOW);
+    expect(store.subscriptions.get(USER_ID)?.status).toBe("pending");
+    expect(store.subscriptions.get(USER_ID)?.planName).toBe("starter");
+    expect(store.subscriptions.get(USER_ID)?.lastEventAt).toEqual(NOW);
 
     const second = await reconcileMercadoPagoPreapproval(deps);
 
     expect(second).toEqual({ status: "no_change", reason: "stale" });
     expect(mp.calls).toHaveLength(2);
     expect(store.observedWrites).toHaveLength(1);
-    expect(store.subscriptions.get("user_1")?.lastEventAt).toEqual(NOW);
+    expect(store.subscriptions.get(USER_ID)?.lastEventAt).toEqual(NOW);
   });
 
   it("descarta un snapshot que no es más nuevo que el aplicado, sin escribir", async () => {
@@ -327,12 +471,13 @@ describe("reconcileMercadoPagoPreapproval: sin cambios", () => {
         lastEventAt: NOW,
       }),
     });
-    const mp = recordFetch(() => jsonResponse(preapprovalBody()));
+    const mp = recordFetch(() =>
+      jsonResponse(searchBody([preapprovalBody({ status: "authorized" })]))
+    );
 
     const result = await reconcileMercadoPagoPreapproval({
-      externalId: PREAPPROVAL_ID,
+      userId: USER_ID,
       provider: MERCADOPAGO_PROVIDER,
-      userId: "user_1",
       store,
       accessToken: TOKEN,
       fetchImpl: mp.fetchImpl,
@@ -341,7 +486,7 @@ describe("reconcileMercadoPagoPreapproval: sin cambios", () => {
 
     expect(result).toEqual({ status: "no_change", reason: "stale" });
     expect(store.observedWrites).toHaveLength(0);
-    expect(store.subscriptions.get("user_1")?.planName).toBe("pro");
-    expect(store.subscriptions.get("user_1")?.lastEventAt).toEqual(NOW);
+    expect(store.subscriptions.get(USER_ID)?.planName).toBe("pro");
+    expect(store.subscriptions.get(USER_ID)?.lastEventAt).toEqual(NOW);
   });
 });

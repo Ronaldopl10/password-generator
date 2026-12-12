@@ -9,10 +9,16 @@
  * y el reducer es lo único específico de la pasarela.
  *
  * Orden de las reglas (no cambiar): primero el tipo de evento, después la marca
- * de tiempo (un evento que no es más nuevo que el aplicado se descarta), después
- * la suscripción ajena (el aviso de otro preapproval no toca a este usuario),
- * recién ahí el mapeo de status y al final la resolución del plan. Sin plan
- * local no se aplica nada: nunca un id desconocido, nunca un downgrade.
+ * de tiempo (un evento que no es más nuevo que el aplicado se descarta), recién
+ * ahí el mapeo de status y al final la resolución del plan. Sin plan local no
+ * se aplica nada: nunca un id desconocido, nunca un downgrade.
+ *
+ * Sobre la identidad: para Mercado Pago el dueño de un preapproval es
+ * `external_reference` (el usuario), **no** el id del preapproval. Un usuario
+ * puede tener varios preapprovals (checkouts repetidos) y el que manda es el
+ * que la API reporte como autorizado, así que acá no se descarta un snapshot
+ * por traer un id distinto al guardado: el llamador ya lo eligió para este
+ * usuario.
  *
  * Invariante de negocio: el acceso se gana **sólo** con `authorized`. Ninguna
  * otra transición lo quita antes de que termine el período pago; una
@@ -193,13 +199,14 @@ export function reduceMercadoPagoEvent(
     return { outcome: "stale" };
   }
 
-  // El aviso de otra suscripción no toca a este usuario. Sin esta guarda, el
-  // webhook de un preapproval ajeno dejaba al usuario con un plan pago para
-  // siempre (o le apagaba el suyo).
-  if (current.externalId !== null && current.externalId !== input.snapshot.id) {
-    return { outcome: "ignored" };
-  }
-
+  // Para Mercado Pago la identidad es `external_reference` (el usuario), no el
+  // id del preapproval: un usuario puede tener varios preapprovals por
+  // checkouts repetidos y el que manda es el que la API reporte como
+  // autorizado. Por eso NO se descarta un snapshot por tener otro id: el
+  // llamador (`reconcile.ts`) ya lo eligió para este usuario. Con la guarda
+  // anterior, pagar el primer checkout después de abrir el segundo dejaba al
+  // comprador sin plan: la fila apuntaba al abandonado y este descarte tiraba
+  // el snapshot válido.
   const next = nextStateFor(input, current, now);
 
   // Status fuera del mapa (`in_process`, etc.): no se inventa una transición.

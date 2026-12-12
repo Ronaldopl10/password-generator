@@ -13,6 +13,11 @@ import {
 
 const PRODUCTION_TOKEN = "APP_USR-1234567890123456-120414-abc123def456-987654321";
 const TEST_TOKEN = "TEST-1234567890123456-120414-abc123def456-987654321";
+/**
+ * Credencial de PRUEBA con la forma que usa MP hoy: mismo prefijo `APP_USR-`
+ * que una de producción. Valor inventado, no es un token real.
+ */
+const TEST_USER_TOKEN = "APP_USR-1111111111111111-010101-aaaaaaaa-bbbb-123456789";
 const SECRET = "4f8a2b9c1d3e5f708192a3b4c5d6e7f0";
 
 function env(overrides: Record<string, string | undefined> = {}) {
@@ -38,18 +43,18 @@ function issuesOf(overrides: Record<string, string | undefined>): string[] {
 }
 
 describe("readMercadoPagoConfig: casos válidos", () => {
-  it("lee un token de producción y deriva el entorno del prefijo", () => {
+  it("lee las credenciales configuradas", () => {
     expect(readMercadoPagoConfig(env())).toEqual({
       accessToken: PRODUCTION_TOKEN,
       webhookSecret: SECRET,
-      environment: "production",
     });
   });
 
-  it("deriva el entorno de test desde el prefijo del token", () => {
-    const config = readMercadoPagoConfig(env({ MP_ACCESS_TOKEN: TEST_TOKEN }));
-
-    expect(config.environment).toBe("test");
+  it("acepta también un token con prefijo TEST- (formato viejo de prueba)", () => {
+    expect(readMercadoPagoConfig(env({ MP_ACCESS_TOKEN: TEST_TOKEN }))).toEqual({
+      accessToken: TEST_TOKEN,
+      webhookSecret: SECRET,
+    });
   });
 
   it("recorta espacios alrededor de los valores", () => {
@@ -118,32 +123,24 @@ describe("readMercadoPagoConfig: rechazos", () => {
   });
 });
 
-describe("readMercadoPagoConfig: guardia de credencial de test en producción", () => {
-  it("rechaza un token de test en un despliegue de producción", () => {
-    const issues = issuesOf({
-      MP_ACCESS_TOKEN: TEST_TOKEN,
-      VERCEL_ENV: "production",
-    });
+describe("readMercadoPagoConfig: el entorno no se puede derivar del prefijo", () => {
+  // Límite conocido, fijado a propósito: Mercado Pago emite credenciales de
+  // PRUEBA que también empiezan con `APP_USR-` (verificado en el panel,
+  // dic-2026). Si algún día alguien agrega una guardia por prefijo, estos tests
+  // tienen que romperse: la detección real es `GET /users/me` → `test_user`.
+  it("acepta en producción un token con forma de producción aunque sea de prueba", () => {
+    expect(() =>
+      readMercadoPagoConfig(
+        env({ MP_ACCESS_TOKEN: TEST_USER_TOKEN, VERCEL_ENV: "production" })
+      )
+    ).not.toThrow();
+  });
 
-    expect(issues).toEqual([
-      "MP_ACCESS_TOKEN: a test token cannot be used in a production deployment",
+  it("no expone ningún campo de entorno en la config", () => {
+    expect(Object.keys(readMercadoPagoConfig(env())).sort()).toEqual([
+      "accessToken",
+      "webhookSecret",
     ]);
-  });
-
-  it("permite un token de test en preview y en local", () => {
-    expect(() =>
-      readMercadoPagoConfig(env({ MP_ACCESS_TOKEN: TEST_TOKEN, VERCEL_ENV: "preview" }))
-    ).not.toThrow();
-
-    expect(() =>
-      readMercadoPagoConfig(env({ MP_ACCESS_TOKEN: TEST_TOKEN }))
-    ).not.toThrow();
-  });
-
-  it("no dice nada con un token de producción en producción", () => {
-    expect(() =>
-      readMercadoPagoConfig(env({ VERCEL_ENV: "production" }))
-    ).not.toThrow();
   });
 });
 

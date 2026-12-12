@@ -284,7 +284,11 @@ describe("mercadoPagoStrategy: sin escritura", () => {
     expect(store.subscriptions.get("user_1")?.planName).toBe("pro");
   });
 
-  it("no escribe el aviso de un preapproval ajeno al externalId del usuario", async () => {
+  it("aplica el snapshot de otro preapproval del mismo usuario: la identidad es `external_reference`", async () => {
+    // La identidad de MP es `external_reference` (el usuario), no el id del
+    // preapproval: un usuario puede tener varios por checkouts repetidos. Si el
+    // pago es del preapproval que la API reporta como autorizado, este evento
+    // sí se aplica aunque la fila guarde la pista de otro checkout.
     const store = new MemoryStore({
       user_1: state({
         provider: MERCADOPAGO_PROVIDER,
@@ -302,10 +306,16 @@ describe("mercadoPagoStrategy: sin escritura", () => {
       { strategy: mercadoPagoStrategy }
     );
 
-    expect(result).toEqual({ outcome: "ignored" });
-    expect(store.observedWrites).toHaveLength(0);
-    expect(store.subscriptions.get("user_1")?.planName).toBe("pro");
-    expect(store.subscriptions.get("user_1")?.externalId).toBe("otro-preapproval");
+    expect(result).toEqual({ outcome: "applied" });
+    expect(store.observedWrites).toHaveLength(1);
+
+    const subscription = store.subscriptions.get("user_1");
+
+    // Adopta el preapproval autorizado y el plan que dicta el snapshot.
+    expect(subscription?.externalId).toBe(PREAPPROVAL_ID);
+    expect(subscription?.planName).toBe("starter");
+    expect(subscription?.status).toBe("active");
+    expect(subscription?.lastEventAt).toEqual(new Date(EVENT_DATE));
   });
 
   it("informa el conflicto de escritura como `stale` con `conflict: true`", async () => {

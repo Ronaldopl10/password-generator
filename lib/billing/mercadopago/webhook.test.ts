@@ -29,7 +29,6 @@ const EVENT_DATE = "2026-12-04T12:00:00.000-04:00";
 const CONFIG: MercadoPagoConfig = {
   accessToken: TOKEN,
   webhookSecret: SECRET,
-  environment: "test",
 };
 
 /** Respuesta de `GET /preapproval/{id}`: la única fuente de verdad del estado. */
