@@ -38,9 +38,10 @@ function snapshot(overrides: Partial<PreapprovalSnapshot> = {}): PreapprovalSnap
     id: PREAPPROVAL_ID,
     status: "authorized",
     externalReference: "user_1",
-    reason: "starter",
+    // Etiqueta real del checkout: el plan sale del monto y la moneda, no de acá.
+    reason: "IronKey Starter - $2.99 USD/month",
     preapprovalPlanId: "2c4f9e1a7b3d4c5e6f708199",
-    transactionAmount: 19900,
+    transactionAmount: 12600,
     currencyId: "COP",
     frequency: 1,
     frequencyType: "months",
@@ -175,13 +176,59 @@ describe("mercadoPagoStrategy: autorización", () => {
     expect(write.lastEventAt).toEqual(new Date(EVENT_DATE));
   });
 
-  it("normaliza el plan del snapshot: `reason` recortado y en minúsculas", () => {
-    expect(mercadoPagoStrategy.planNameFromPayload(queuePayload(snapshot({ reason: "  Starter  " })))).toBe(
+  it("resuelve el plan por monto y moneda, nunca por `reason`", () => {
+    expect(mercadoPagoStrategy.planNameFromPayload(queuePayload(snapshot()))).toBe(
       "starter"
     );
-    expect(mercadoPagoStrategy.planNameFromPayload(queuePayload(snapshot({ reason: "   " })))).toBeNull();
-    expect(mercadoPagoStrategy.planNameFromPayload(queuePayload(snapshot({ reason: null })))).toBeNull();
+    expect(
+      mercadoPagoStrategy.planNameFromPayload(
+        queuePayload(snapshot({ transactionAmount: 41960 }))
+      )
+    ).toBe("pro");
+    // Aunque `reason` diga el nombre del plan, no se mira: el monto manda.
+    expect(
+      mercadoPagoStrategy.planNameFromPayload(
+        queuePayload(snapshot({ reason: "Pro+" }))
+      )
+    ).toBe("starter");
+    expect(
+      mercadoPagoStrategy.planNameFromPayload(
+        queuePayload(snapshot({ currencyId: "USD" }))
+      )
+    ).toBeNull();
+    expect(
+      mercadoPagoStrategy.planNameFromPayload(
+        queuePayload(snapshot({ transactionAmount: 19900 }))
+      )
+    ).toBeNull();
+    expect(
+      mercadoPagoStrategy.planNameFromPayload(
+        queuePayload(snapshot({ transactionAmount: null }))
+      )
+    ).toBeNull();
+    expect(mercadoPagoStrategy.planNameFromPayload(queuePayload(null))).toBeNull();
     expect(mercadoPagoStrategy.planNameFromPayload(null)).toBeNull();
+  });
+
+  it("aplica el plan starter con un snapshot `authorized` de 12600 COP", async () => {
+    const store = new MemoryStore();
+
+    const result = await applyEventToStore(
+      mpInput(
+        queuePayload(
+          snapshot({ status: "authorized", transactionAmount: 12600, currencyId: "COP" })
+        )
+      ),
+      store,
+      NOW,
+      { strategy: mercadoPagoStrategy }
+    );
+
+    expect(result).toEqual({ outcome: "applied" });
+    expect(store.writes).toHaveLength(1);
+    expect(store.writes[0].data.planId).toBe("plan_starter");
+    expect(store.writes[0].data.planName).toBe("starter");
+    expect(store.writes[0].data.status).toBe("active");
   });
 });
 
@@ -222,9 +269,11 @@ describe("mercadoPagoStrategy: sin escritura", () => {
 
   it("no resuelve un plan que la base no conoce y no degrada el plan actual", async () => {
     const store = new MemoryStore({ user_1: state({ planName: "pro", status: "active" }) });
+    // El monto mapea a `starter`, pero ese plan no existe en la base.
+    store.plans.delete("starter");
 
     const result = await applyEventToStore(
-      mpInput(queuePayload(snapshot({ reason: "enterprise" }))),
+      mpInput(queuePayload(snapshot())),
       store,
       NOW,
       { strategy: mercadoPagoStrategy }

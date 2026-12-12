@@ -94,6 +94,10 @@ anotado para cuando se aborde.
 >
 > También, ¿recuerdas que en sesiones anteriores (creo que justo configurando dodo) te dije como trabajar cuando nos toque hacer pasos a pasos? osea que si yo debo hacer algo indicame el paso y espera por mi respuesta para así si es efectivo continuar al otro paso ¿recuerdas (engram)?
 
+**L5** (11-dic-2026, verbatim): *«Pero, pero, peroooo ¿cómo que ocultar el botón de pago, de mercado pago? sí lo necesitamos.»*
+
+Consecuencia: **el botón de MP NO se oculta.** Se agrega una unidad nueva: reconciliación al volver del checkout (`GET /preapproval/{id}`), porque MP **no entrega webhooks** en esta app (verificado: cero peticiones en Request Logs con una suscripción de sandbox autorizada y el simulador devolviendo 502 sin llegar al borde).
+
 **L4** (4-dic-2026, corrección de orden, decidida al cerrar T6):
 
 > Se invierte T7/T8: **primero se reescribe la ruta, después se registra el

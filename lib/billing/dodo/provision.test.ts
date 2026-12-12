@@ -1002,7 +1002,8 @@ function mercadopagoPayload(overrides: Record<string, unknown> = {}) {
       externalReference: "user_1",
       reason: "starter",
       preapprovalPlanId: "2c4f9e1a7b3d4c5e6f708199",
-      transactionAmount: 19900,
+      // Precio de lista real (starter): el plan se resuelve por monto.
+      transactionAmount: 12600,
       currencyId: "COP",
       frequency: 1,
       frequencyType: "months",

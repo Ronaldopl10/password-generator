@@ -80,32 +80,36 @@ function readNumber(value: unknown): number | null {
  * `id` y `status` son obligatorios (sin ellos el evento no identifica nada). El
  * resto es opcional: se degrada a `null` en lugar de tirar, porque un campo
  * nuevo o ausente en MP no puede voltear el webhook entero.
+ *
+ * Es pública porque la respuesta de **creación** (`POST /preapproval`) tiene la
+ * misma forma que la de lectura: el mismo mapeo sirve para guardar el
+ * preapproval recién creado sin esperar al webhook.
  */
-function readSnapshot(body: unknown): PreapprovalSnapshot | null {
-  if (!isRecord(body)) {
+export function toPreapprovalSnapshot(raw: unknown): PreapprovalSnapshot | null {
+  if (!isRecord(raw)) {
     return null;
   }
 
-  const id = readString(body.id);
-  const status = readString(body.status);
+  const id = readString(raw.id);
+  const status = readString(raw.status);
 
   if (id === null || status === null) {
     return null;
   }
 
-  const autoRecurring = isRecord(body.auto_recurring) ? body.auto_recurring : null;
+  const autoRecurring = isRecord(raw.auto_recurring) ? raw.auto_recurring : null;
 
   return {
     id,
     status,
-    externalReference: readString(body.external_reference),
-    reason: readString(body.reason),
-    preapprovalPlanId: readString(body.preapproval_plan_id),
+    externalReference: readString(raw.external_reference),
+    reason: readString(raw.reason),
+    preapprovalPlanId: readString(raw.preapproval_plan_id),
     transactionAmount: readNumber(autoRecurring?.transaction_amount),
     currencyId: readString(autoRecurring?.currency_id),
     frequency: readNumber(autoRecurring?.frequency),
     frequencyType: readString(autoRecurring?.frequency_type),
-    nextBillingDate: readString(body.next_billing_date),
+    nextBillingDate: readString(raw.next_billing_date),
   };
 }
 
@@ -166,7 +170,7 @@ export async function fetchPreapproval(
     return { ok: false, reason: "invalid_response" };
   }
 
-  const preapproval = readSnapshot(body);
+  const preapproval = toPreapprovalSnapshot(body);
 
   if (preapproval === null) {
     return { ok: false, reason: "invalid_response" };

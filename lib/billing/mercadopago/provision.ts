@@ -24,6 +24,7 @@ import {
 import type { CurrentState, ReduceResult } from "@/lib/billing/dodo/events";
 import type { PreapprovalSnapshot } from "@/lib/billing/mercadopago/client";
 import { MERCADOPAGO_PROVIDER, reduceMercadoPagoEvent } from "./events";
+import { planNameForAmount } from "./pricing";
 import type {
   WebhookApplyArgs,
   WebhookProviderAdapter,
@@ -95,8 +96,12 @@ function eventDateOf(payload: unknown): string | null {
 }
 
 /**
- * Nombre de plan que sugiere el snapshot: `reason` de la respuesta de MP,
- * recortado y en minúsculas. El motivo del body del webhook nunca se usa.
+ * Nombre de plan que sugiere el snapshot: se resuelve por **monto y moneda**
+ * del preapproval, que los fija nuestro checkout.
+ *
+ * `reason` no se usa para nada: es texto libre del vendedor (la etiqueta de
+ * precio) y nunca coincide con un plan de la base, así que mapear por ahí deja
+toda suscripción en `unresolved`.
  */
 function planNameFromPayload(
   data: Record<string, unknown> | null
@@ -107,9 +112,7 @@ function planNameFromPayload(
     return null;
   }
 
-  const reason = nonEmptyString(snapshot.reason);
-
-  return reason === null ? null : reason.toLowerCase();
+  return planNameForAmount(snapshot.transactionAmount, snapshot.currencyId);
 }
 
 /** `string` / `Date` → `Date` válida; cualquier otra cosa (o inválida) → `null`. */
