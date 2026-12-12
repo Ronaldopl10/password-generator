@@ -116,3 +116,28 @@ Consecuencia: se confirma la preferencia #1198 (un paso por vez) como regla de
 entrega de esta unidad; el registro del webhook en MP (`save_webhook` del MCP)
 pasa a ser un paso propio que necesita OK del owner; la creación de
 `preapproval_plan` queda fuera de alcance.
+
+## Pendientes (para retomar, no bloquean)
+
+Sesión del 11-dic-2026. Commits: `a93f090` (webhook + seam), `f837b88` (reconciliación + mapeo por monto), `a213828` (back_url + README), `8baa62b` (barrido), `6434e8a` (H1 + H2 del verificador).
+
+### 1. Segunda pasada del verificador
+La primera pasada **rechazó** el trabajo con dos hallazgos altos (H1 identidad pisada, H2 escritura sin sesión), ambos corregidos y desplegados en `6434e8a`. Falta confirmar con una pasada nueva sobre ese commit, con `Risk: item 2 + item 3`.
+Qué debe mirar: que el reconciliador no dependa de ningún id guardado, que `create-preference` resuelva el usuario por sesión, y que el reducer no haya quedado sin guardia equivalente a la eliminada.
+
+### 2. Advisories del verificador (bajos, documentados, sin arreglar)
+- **H3** — el modo sombra no deja rastro durable: `decideMercadoPagoWebhook` devuelve `row: null` al fallar la firma, así que la rama de persistencia de cuarentena es inalcanzable y encender `MP_WEBHOOK_ENFORCE` no tendría baseline observable en la base (solo `console.warn`).
+- **H4** — un evento MP `pending` sobre una fila con `provider IS NULL` libera `checkoutLockUntil` de Dodo (`lib/billing/dodo/provision-prisma.ts` en `upsertFromWebhook`): ventana de 60 s, requiere el `userId`.
+- **H5** — `app/api/mercadopago/create-preference/route.ts` lee `MP_ACCESS_TOKEN` directo del módulo en vez de usar `readMercadoPagoConfig`; un token mal formado se descubre al llamar a MP. Pre-existente.
+
+### 3. Verificar el otorgamiento con un pago real
+Único eslabón no ejercitado en vivo (cubierto por tests). Bloqueado por plata.
+Camino barato: bajar temporalmente `PLAN_PRICES.starter` a `1000` COP `+` agregar `"1000": "starter"` en `MERCADOPAGO_PLAN_BY_AMOUNT`, deployar, pagar **1.000 COP (~US$0.25)**, verificar que la `Subscription` quede `status active` con `planId` de starter, y revertir las dos líneas con otro deploy. Después cancelar la suscripción desde **Tus suscripciones** en MP.
+
+### Aprendizajes de MP que costaron tiempo
+- **No hay API de cupones** (`/v1/coupons`, `/coupons`, `/v1/discounts` → 404) ni sección de cupones en la cuenta ni en el panel de developers. La receta de cupón 100% de Dodo **no existe** en MP.
+- **MP no entrega webhooks en esta app**: ni el simulador (502 sin llegar al borde, 3/3 intentos) ni una suscripción de sandbox autorizada generaron una sola petición (Request Logs de Vercel vacíos). De ahí la reconciliación y el barrido.
+- **`subscription_preapproval` = "vinculación"**, no creación: un preapproval abandonado en `pending` no dispara nada.
+- **Credenciales de prueba de MP empiezan con `APP_USR-`**, igual que las de producción. No se distinguen por prefijo; se detectan con `GET /users/me` → `tags: ["test_user"]`.
+- **Sandbox**: el pagador debe ser otro usuario de prueba ("Payer and collector cannot be the same user"); "Dinero disponible" no sirve para suscripciones (cobro recurrente exige tarjeta); tarjetas de Colombia: MC `5254 1336 7440 3564`, Visa `4013 5406 8274 6260`, débito `4915 1120 5524 6507` (la `5031 7557 3453 0604` es de Argentina).
+- **Vercel**: `Runtime Logs` solo muestra invocaciones; para ver un 502 en el borde hay que usar **Request Logs** (`?datasource=legacy-logs`).
