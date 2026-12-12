@@ -30,3 +30,19 @@ jobs:
           curl --fail --silent --show-error \
             -X POST "$APP_URL/api/internal/billing/drain" \
             -H "Authorization: Bearer $BILLING_CRON_SECRET"
+
+      # Mercado Pago no entrega webhooks en esta app: la reconciliación corre
+      # cuando el navegador del comprador vuelve del checkout. Si paga y cierra
+      # el navegador, nadie la llama y la suscripción queda `pending`. Este
+      # barrido la retoma sin depender del navegador.
+      - name: POST /api/internal/billing/reconcile
+        # `always()`: si el drenaje de Dodo falla, el barrido de MP igual tiene
+        # que correr. Los dos circuitos son independientes.
+        if: always()
+        env:
+          APP_URL: ${{ secrets.APP_URL }}
+          BILLING_CRON_SECRET: ${{ secrets.BILLING_CRON_SECRET }}
+        run: |
+          curl --fail --silent --show-error \
+            -X POST "$APP_URL/api/internal/billing/reconcile" \
+            -H "Authorization: Bearer $BILLING_CRON_SECRET"
